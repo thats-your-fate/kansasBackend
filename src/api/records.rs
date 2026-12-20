@@ -2,7 +2,8 @@
 use super::{error::ApiError, state::AppState};
 use axum::{
     extract::{Path, Query, State},
-    response::Redirect,
+    http::{header, Method},
+    response::{IntoResponse, Redirect, Response},
     Json,
 };
 use chrono::NaiveDate;
@@ -29,16 +30,34 @@ pub async fn documents_for_well(
 pub async fn download(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-) -> Result<(axum::http::HeaderMap, Redirect), ApiError> {
-    let key: Option<String> = sqlx::query_scalar(r#"SELECT d.content_object_storage_key FROM ks_well_document d
-      JOIN ks_well w ON w.internal_well_id=d.well_id JOIN ks_document_version v ON v.id=d.current_version_id
+    method: Method,
+) -> Result<Response, ApiError> {
+    let document: Option<(String, i64)> = sqlx::query_as(r#"SELECT d.content_object_storage_key, v.size_bytes FROM ks_well_document d
+      JOIN ks_well w ON w.internal_well_id=d.well_id JOIN ks_document_version v ON v.id=d.current_version_id AND v.document_id=d.id
       JOIN ks_ingestion_run r ON r.id=d.source_ingestion_run_id
       WHERE d.id=$1 AND d.public_access_state='public' AND NOT w.is_tombstoned
         AND r.parser_version='kgs-public-pdf-v1' AND d.content_object_storage_key=v.object_storage_key"#)
-      .bind(id).fetch_optional(&state.pool).await?.flatten();
-    let key = key.ok_or_else(|| ApiError::NotFound("Public PDF not found".into()))?;
+      .bind(id).fetch_optional(&state.pool).await?;
+    download_response(method, document).await
+}
+
+async fn download_response(
+    method: Method,
+    document: Option<(String, i64)>,
+) -> Result<Response, ApiError> {
+    let (key, size) = document.ok_or_else(|| ApiError::NotFound("Public PDF not found".into()))?;
     if !key.starts_with("kansas/documents/sha256/") || key.contains("..") {
         return Err(ApiError::internal("invalid document key"));
+    }
+    // A 307 preserves HEAD, but the R2 signature authorizes GET only. Use
+    // the same public version's immutable upload metadata without signing.
+    if method == Method::HEAD {
+        return Ok([
+            (header::CONTENT_TYPE, "application/pdf".to_owned()),
+            (header::CONTENT_LENGTH, size.to_string()),
+            (header::CACHE_CONTROL, "private, no-store".to_owned()),
+        ]
+        .into_response());
     }
     let signed = tokio::task::spawn_blocking(move || -> Result<String, String> {
         let get =
@@ -98,7 +117,7 @@ pub async fn download(
         axum::http::header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("private, no-store"),
     );
-    Ok((headers, Redirect::temporary(&signed)))
+    Ok((headers, Redirect::temporary(&signed)).into_response())
 }
 
 #[derive(Deserialize)]
@@ -193,5 +212,58 @@ mod tests {
         drop(db);
         pool.close().await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        http::{Request, StatusCode},
+        routing::get,
+        Router,
+    };
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn head_uses_pdf_metadata_without_a_get_only_redirect() {
+        let app = Router::new().route(
+            "/",
+            get(|method: Method| async move {
+                download_response(
+                    method,
+                    Some(("kansas/documents/sha256/example".into(), 1230849)),
+                )
+                .await
+            }),
+        );
+        let response = app
+            .oneshot(Request::head("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let h = response.headers();
+        assert_eq!(h[header::CONTENT_TYPE], "application/pdf");
+        assert_eq!(h[header::CONTENT_LENGTH], "1230849");
+        assert_eq!(h[header::CACHE_CONTROL], "private, no-store");
+        assert!(!h.contains_key(header::LOCATION));
+        assert!(to_bytes(response.into_body(), 0).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn both_methods_require_a_public_version_and_valid_key() {
+        for method in [Method::HEAD, Method::GET] {
+            assert!(matches!(
+                download_response(method.clone(), None).await,
+                Err(ApiError::NotFound(_))
+            ));
+            for key in ["private/file", "kansas/documents/sha256/../other"] {
+                assert!(matches!(
+                    download_response(method.clone(), Some((key.into(), 8))).await,
+                    Err(ApiError::Internal(_))
+                ));
+            }
+        }
     }
 }
