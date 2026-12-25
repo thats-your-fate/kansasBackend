@@ -1086,11 +1086,22 @@ async fn export_production_monthly(
 ) -> Result<u64> {
     let mut rows = sqlx::query(
         r#"
+        WITH membership AS (
+            SELECT l.lease_kid, l.product, count(DISTINCT wl.well_id) AS member_count
+            FROM ks_well_lease_link wl
+            JOIN ks_lease l ON l.id=wl.lease_id AND l.product=wl.product
+            JOIN ks_well w ON w.internal_well_id=wl.well_id AND NOT w.is_tombstoned
+            WHERE wl.link_method IN ('exact_identifier','exact_api_number')
+              AND wl.confidence=1
+            GROUP BY l.lease_kid, l.product
+        )
         SELECT id, lease_kid, product, year, month, production_volume, reported_lease_name, dor_code,
+               coalesce(member_count,0)::bigint AS verified_member_count,
                api_number_raw, field_name, producing_zone, operator, county, township, township_direction,
                range, range_direction, section, spot, source_latitude, source_longitude, source_crs,
                reported_contributing_wells, source_url
         FROM ks_lease_production_month
+        LEFT JOIN membership USING (lease_kid,product)
         WHERE record_kind = 'monthly'
           AND ($1::integer IS NULL OR year = $1)
           AND ($2::date IS NULL OR make_date(year,month,1)>=$2)
@@ -1114,6 +1125,8 @@ async fn export_production_monthly(
         let volume_string = volume.to_string();
         let payload = json!({
             "product": product,
+            // Current inventory membership is not historical attribution.
+            "current_verified_member_count": row.try_get::<i64, _>("verified_member_count")?,
             "lease_kid": row.try_get::<String, _>("lease_kid")?,
             "reported_lease_name": row.try_get::<Option<String>, _>("reported_lease_name")?,
             "dor_code": row.try_get::<Option<String>, _>("dor_code")?,
