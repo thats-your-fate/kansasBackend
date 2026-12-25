@@ -668,6 +668,8 @@ async fn export_wells(
             "location_confidence": row.try_get::<Option<String>, _>("location_confidence")?,
             "location_warning": row.try_get::<Option<String>, _>("location_warning")?,
             "source_crs": row.try_get::<String, _>("source_crs")?,
+            "permit_date": row.try_get::<Option<NaiveDate>, _>("permit_date")?
+                .filter(|d| *d <= Utc::now().date_naive() && !matches!(chrono::Datelike::year(d), 1900 | 1901 | 9999)),
             "permit_date_raw": row.try_get::<Option<String>, _>("permit_date_raw")?,
             "spud_date_raw": row.try_get::<Option<String>, _>("spud_date_raw")?,
             "completion_date_raw": row.try_get::<Option<String>, _>("completion_date_raw")?,
@@ -798,8 +800,54 @@ async fn export_wellbores(pool: &PgPool, writer: &mut EntityPartWriter) -> Resul
     Ok(count)
 }
 
+// A KGS inventory permit and a KCC intent have different provenance and
+// independent keys. No permit action or filing day is inferred from an intent.
+fn permit_record(well_id: Uuid, api14: &str, day: NaiveDate) -> RegulatoryRecordV1 {
+    let source_key = format!("ks:regulatory_record:kgs_permit:{well_id}");
+    RegulatoryRecordV1 {
+        source: envelope(
+            source_key,
+            None,
+            json!({
+                "api14": api14,
+                "basis": "kgs_well_inventory",
+                "permit_date": day,
+            }),
+        ),
+        well_source_key: Some(keys::well(well_id)),
+        original_well_source_key: None,
+        record_type: "permit_reported".to_owned(),
+        record_subtype: None,
+        effective_at: date_start(day),
+        filed_at: None,
+        status: None,
+        title: Some("KGS reported permit date".to_owned()),
+        summary: None,
+        relationship_resolution_status: "resolved".to_owned(),
+    }
+}
+
 async fn export_regulatory_records(pool: &PgPool, writer: &mut EntityPartWriter) -> Result<u64> {
     let mut count = 0_u64;
+
+    let mut permits = sqlx::query(
+        "SELECT internal_well_id, api14, permit_date FROM ks_well
+         WHERE NOT is_tombstoned AND api14 ~ '^15[0-9]{12}$'
+           AND permit_date <= CURRENT_DATE AND extract(year FROM permit_date) NOT IN (1900,1901,9999)
+         ORDER BY internal_well_id",
+    )
+    .fetch(pool);
+    while let Some(row) = permits.try_next().await? {
+        let record = permit_record(
+            row.try_get("internal_well_id")?,
+            row.try_get("api14")?,
+            row.try_get("permit_date")?,
+        );
+        record.validate()?;
+        writer.push(&record.source.source_key, &record)?;
+        count += 1;
+    }
+    drop(permits);
 
     let mut intents = sqlx::query(
         r#"
@@ -1224,5 +1272,30 @@ mod identity_tests {
             assert_eq!(name.as_deref(), expected_name);
             assert_eq!(number.as_deref(), expected_number);
         }
+    }
+}
+
+#[cfg(test)]
+mod permit_date_tests {
+    use super::*;
+    use crate::normalize::kgs_wells::{parse_api_number, parse_kgs_date};
+
+    #[test]
+    fn kgs_permit_is_not_the_drilling_intent() {
+        // KGS Oil and Gas Wells Download, observed 2026-12-25.
+        let api = "15007210550000";
+        let d = parse_kgs_date(Some("11/26/1980"), "arcgis").unwrap();
+        assert_eq!(Some(d), parse_kgs_date(Some("26-NOV-1980"), "zip"));
+        let id = Uuid::nil();
+        let permit = permit_record(id, api, d);
+        assert_ne!(permit.source.source_key, keys::regulatory_record_intent(id));
+        assert_eq!(permit.well_source_key, Some(keys::well(id)));
+        assert_eq!(permit.effective_at.unwrap().date_naive(), d);
+        assert!(permit.filed_at.is_none());
+        assert_ne!(
+            parse_api_number(Some(api), None).api14,
+            parse_api_number(Some("15007210550100"), None).api14
+        );
+        assert_eq!(permit, permit_record(id, api, d));
     }
 }
