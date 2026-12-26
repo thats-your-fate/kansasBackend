@@ -398,19 +398,22 @@ def main():
                 report['needs_review'] += len(reviews)
                 report['review_documents'].extend(reviews)
                 page_hash, count, imported = result
-                query(f"""INSERT INTO ks_document_scan(well_id,page_hash,document_count) VALUES
-                  ({sql(well['id'])}::uuid,{sql(page_hash)},{count}) ON CONFLICT(well_id) DO UPDATE SET
-                  checked_at=now(),page_hash=EXCLUDED.page_hash,document_count=EXCLUDED.document_count,error=NULL,failures=0;""")
-                report['checked'] += 1
-                report['imported'] += len(imported)
-                print(json.dumps(dict(kid=well['kgs_kid'], api14=well['api14'], documents=len(imported))), flush=True)
             except Exception as error:
                 message = safe_error(error)
                 query(f"""INSERT INTO ks_document_scan(well_id,error,failures) VALUES
                   ({sql(well['id'])}::uuid,{sql(message)},1) ON CONFLICT(well_id) DO UPDATE SET
-                  checked_at=now(),error=EXCLUDED.error,failures=ks_document_scan.failures+1;""")
+                  checked_at=now(),error=EXCLUDED.error,failures=ks_document_scan.failures+1;""", retry_connect=True)
                 report['failed'] += 1
                 report['failures'].append(dict(kid=well['kgs_kid'], error=message))
+            else:
+                # A failed checkpoint is not a failed source scan. Do not write a
+                # second, conflicting status or repeat PDF imports on reconnect.
+                query(f"""INSERT INTO ks_document_scan(well_id,page_hash,document_count) VALUES
+                  ({sql(well['id'])}::uuid,{sql(page_hash)},{count}) ON CONFLICT(well_id) DO UPDATE SET
+                  checked_at=now(),page_hash=EXCLUDED.page_hash,document_count=EXCLUDED.document_count,error=NULL,failures=0;""", retry_connect=True)
+                report['checked'] += 1
+                report['imported'] += len(imported)
+                print(json.dumps(dict(kid=well['kgs_kid'], api14=well['api14'], documents=len(imported))), flush=True)
             write_json(directory / 'latest-run.json', report)
             time.sleep(float(os.environ.get('KS_DOCUMENTS_DELAY', '0.3')))
         report['completed_at'] = datetime.now(timezone.utc).isoformat()
