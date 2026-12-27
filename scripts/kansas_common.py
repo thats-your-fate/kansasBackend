@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
 from urllib.parse import urlsplit, unquote, parse_qs
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,15 +35,36 @@ def pg_env():
     return env
 
 
-def query(statement, timeout=120):
-    result = subprocess.run(['psql', '-X', '-qAt', '-v', 'ON_ERROR_STOP=1'],
-                            input="SET standard_conforming_strings=on;\n" + statement,
-                            env=pg_env(), capture_output=True, text=True, timeout=timeout)
-    if result.returncode:
-        # PostgreSQL can include submitted values in error detail. Keep those private.
-        raise RuntimeError('database_operation_failed: ' +
-                           next((s for s in result.stderr.splitlines() if 'ERROR:' in s), 'psql failed')[:180])
-    return result.stdout.strip()
+def psql_failure(result):
+    # Only failures during connection setup prove no transaction was sent.
+    # Never include libpq's endpoint, identity, or submitted values in logs.
+    message = result.stderr.lower()
+    if 'authentication failed' in message or 'no pg_hba.conf entry' in message:
+        return 'authentication'
+    unavailable = ('connection refused', 'timeout expired', 'database system is starting up',
+                   'too many clients', 'remaining connection slots are reserved')
+    if (result.returncode == 2 and not result.stdout
+            and message.startswith('psql: error: connection to server')
+            and any(marker in message for marker in unavailable)):
+        return 'connect_unavailable'
+    if result.returncode == 3 or message.startswith('error:'):
+        return 'statement_failed'
+    if 'server closed the connection' in message or 'connection to server was lost' in message:
+        return 'connection_lost'
+    return 'psql_failed'
+
+
+def query(statement, timeout=120, *, retry_connect=False):
+    for attempt in range(3):
+        result = subprocess.run(['psql', '-X', '-qAt', '-v', 'ON_ERROR_STOP=1'],
+                                input="SET standard_conforming_strings=on;\n" + statement,
+                                env=pg_env(), capture_output=True, text=True, timeout=timeout)
+        if not result.returncode:
+            return result.stdout.strip()
+        reason = psql_failure(result)
+        if not retry_connect or reason != 'connect_unavailable' or attempt == 2:
+            raise RuntimeError(f'database_operation_failed: {reason} (psql exit {result.returncode})')
+        time.sleep((5, 15)[attempt])
 
 
 def rows(statement, timeout=120):
