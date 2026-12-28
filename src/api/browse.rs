@@ -559,8 +559,20 @@ async fn top_fields(pool: &sqlx::PgPool) -> Result<Vec<BrowseSummaryEntry>, sqlx
 }
 
 async fn recent_activity(pool: &sqlx::PgPool) -> Result<Vec<BrowseActivityEvent>, sqlx::Error> {
-    let rows = sqlx::query(
-        r#"
+    // Rank narrow event rows before joining well details. Once the first batch
+    // contains eight eligible rows, no older event can displace any of them.
+    // An incomplete batch must fall back to the full, source-filtered query.
+    let order =
+        "COALESCE(e.occurred_at, e.published_at, e.observed_at) DESC, e.created_at DESC, e.id DESC";
+    let candidates = format!(
+        "(SELECT id, event_type, occurred_at, published_at, observed_at, created_at,
+                 related_well_id, related_county
+          FROM ks_event e WHERE related_well_id IS NOT NULL
+          ORDER BY {order} LIMIT 128)"
+    );
+    let query = |events: &str| {
+        format!(
+            r#"
         SELECT
             e.id,
             e.event_type,
@@ -574,7 +586,7 @@ async fn recent_activity(pool: &sqlx::PgPool) -> Result<Vec<BrowseActivityEvent>
             COALESCE(w.operator_name_kgs_reported_current, w.operator_name_kgs_original) AS operator,
             w.field_name,
             w.lease_name
-        FROM ks_event e
+        FROM {events} e
         JOIN ks_well w ON w.internal_well_id = e.related_well_id
         WHERE w.source_ingestion_run_id IN (
             SELECT r.id
@@ -584,13 +596,21 @@ async fn recent_activity(pool: &sqlx::PgPool) -> Result<Vec<BrowseActivityEvent>
               AND r.status = 'completed'
               AND r.row_count > 100000
         )
-        ORDER BY COALESCE(e.occurred_at, e.published_at, e.observed_at) DESC, e.created_at DESC
+        ORDER BY {order}
         LIMIT $1
-        "#,
-    )
-    .bind(ACTIVITY_LIMIT)
-    .fetch_all(pool)
-    .await?;
+        "#
+        )
+    };
+    let mut rows = sqlx::query(&query(&candidates))
+        .bind(ACTIVITY_LIMIT)
+        .fetch_all(pool)
+        .await?;
+    if rows.len() < ACTIVITY_LIMIT as usize {
+        rows = sqlx::query(&query("ks_event"))
+            .bind(ACTIVITY_LIMIT)
+            .fetch_all(pool)
+            .await?;
+    }
 
     Ok(rows
         .into_iter()
@@ -1487,6 +1507,57 @@ mod tests {
         human_event_type, normalize_directory_page, normalize_directory_page_size, slugify,
         total_pages,
     };
+
+    #[tokio::test]
+    #[ignore = "requires BROWSE_TEST_DATABASE_URL pointing at isolated PostgreSQL"]
+    async fn recent_activity_keeps_older_eligible_wells_when_the_newest_batch_is_ineligible() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&std::env::var("BROWSE_TEST_DATABASE_URL").expect("local test database"))
+            .await
+            .unwrap();
+        // One private connection with temporary tables only.
+        sqlx::raw_sql(
+            r#"
+            CREATE TEMP TABLE ks_source AS SELECT 1 AS id, 'KGS_WELLS_ZIP'::text AS code;
+            CREATE TEMP TABLE ks_ingestion_run AS
+              SELECT id, 1 AS source_id, 'completed'::text AS status, n AS row_count
+              FROM (VALUES (1, 200000), (2, 1)) AS runs(id, n);
+            CREATE TEMP TABLE ks_well AS
+              SELECT id AS internal_well_id, id AS source_ingestion_run_id,
+                     NULL::text AS api14, NULL::text AS api_raw, NULL::text AS kgs_kid,
+                     NULL::text AS well_name, NULL::text AS county, NULL::text AS field_name,
+                     NULL::text AS operator_name_kgs_reported_current,
+                     NULL::text AS operator_name_kgs_original, NULL::text AS lease_name
+              FROM generate_series(1, 2) id;
+            CREATE TEMP TABLE ks_event AS
+              SELECT gen_random_uuid() AS id, 'SPUD_RECORDED'::text AS event_type,
+                     NULL::timestamptz AS occurred_at, NULL::timestamptz AS published_at,
+                     now() - n * interval '1 day' AS observed_at, now() AS created_at,
+                     NULL::text AS related_county, CASE WHEN n <= 130 THEN 2 ELSE 1 END AS related_well_id
+              FROM generate_series(1, 140) n;
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        for eligible in [1, 2] {
+            let expected: Vec<uuid::Uuid> = sqlx::query_scalar(
+                "SELECT id FROM pg_temp.ks_event WHERE related_well_id <= $1 ORDER BY observed_at DESC LIMIT 8",
+            )
+            .bind(eligible)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            let rows = super::recent_activity(&pool).await.unwrap();
+            assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), expected);
+            sqlx::query("UPDATE pg_temp.ks_ingestion_run SET row_count = 200000 WHERE id = 2")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
 
     #[test]
     fn human_event_type_formats_screaming_snake_case() {
